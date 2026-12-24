@@ -30,34 +30,60 @@ different paths fails. The sample and queue stay in the temporary directory.
 
 ## In an existing GitHub App
 
-In your app use a fresh directory on a single persistent host. Copy the two
-`.mts` files there and run the generator once. Keep the files and queue private.
-With [Octokit webhooks](https://github.com/octokit/webhooks.js) 14.2.0, register the
-handler on your existing verified receiver. Resolve `authorizedRepositoryId`
-from the app's installation policy before the callback.
+Copy the two `.mts` files to a fresh private directory on one persistent
+host. Run the generator once and review the code and `first-job/job.json`.
+
+With [Octokit webhooks 14.2.0](https://github.com/octokit/webhooks.js/tree/v14.2.0),
+have your receiver await `webhooks.verifyAndReceive` with the raw body and
+signature. Send a 2xx for an accepted branch push only after both writes
+succeed. Fail the request on errors or timeout. The default
+`createNodeMiddleware` can send 202 after nine seconds, even while reading
+the body. The three-second timeout in `savePush` covers only the queue request.
+
+Resolve `authorizedRepositoryId` from your installation policy. Implement
+`retainOriginal` in your app to durably store the authorized event (delivery
+ID, name and full payload) before returning. Preserve the original on
+redelivery and reject conflicting data.
 
 ```ts
 import { savePush } from "./push.mts";
 
 webhooks.on("push", async event => {
   if (event.payload.repository.id !== authorizedRepositoryId) return;
+  if (event.payload.deleted || !event.payload.ref.startsWith("refs/heads/")) return;
+  await retainOriginal(event);
   await savePush(event);
 });
 ```
 
-Use signature verification at ingress. Await the save and handle failures.
-A timeout leaves the outcome uncertain. Call `inspectPush` with the original
-authorized event to check without submitting. When its status is `pending`,
-set `delivery_id` to the returned ID. Run the following from the directory
-containing the generated worker, then call `inspectPush` again for `report`.
+On macOS or Linux, supervise one worker in that directory for **all** saved
+pushes. Keep the calculation safe to repeat. If the worker exits on error,
+check pending IDs and fix the cause before restarting.
+
+```sh
+node first-job/worker.mjs serve
+```
+
+### After a timeout or restart
+
+A lost reply leaves the save uncertain. Reload the original event,
+reauthorize the repository and reader, then call `inspectPush(event)` from
+`push.mts` with the unchanged event. It rebuilds the input and checks it
+without submitting. The ID or queue projection alone won't work.
+Stop on conflict or unknown status.
+
+A `succeeded` response includes `report`. For `pending`, let the worker
+finish. Only for manual recovery with the worker stopped, set `delivery_id`
+to the returned ID and run this from the same directory. Then call
+`inspectPush(event)` again.
 
 ```sh
 node first-job/worker.mjs work-next --id "$delivery_id"
 ```
 
-Stop on conflicts. Keep the original delivery ID and snapshot for checks.
-Authorize readers separately. The queue contains repository ID, ref,
-before/after hashes and file paths. Keep the calculation safe to repeat.
+Limit access and retention for both stores. The queue contains repository
+ID, ref, before/after hashes and file paths. The full event can contain
+personal data.
 
 Counts cover only the paths GitHub supplies. `coverageWarning` flags missing
 file lists, a commit with at least 3,000 path entries or a delivery at the
